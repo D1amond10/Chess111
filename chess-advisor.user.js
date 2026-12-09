@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Chess Advisor — Instant Stockfish (Chess.com & Lichess)
 // @namespace    local.chess.advisor.sf.instant
-// @version      3.0
-// @description  Мгновенный локальный Stockfish в браузере (Web Worker) + облачный резерв, стрелка и озвучка для Chess.com и Lichess
+// @version      3.1
+// @description  Мгновенный локальный Stockfish в браузере (Web Worker) + облачный резерв, стрелка, озвучка и скрытие панели для Chess.com и Lichess
 // @match        https://www.chess.com/*
 // @match        https://lichess.org/*
 // @grant        GM_xmlhttpRequest
@@ -47,13 +47,13 @@
     q: 'ферзя', r: 'ладью', b: 'слона', n: 'коня',
   };
 
-  // --- Стили панели ---
+  // --- Стили панели и кнопки-точки ---
   const style = document.createElement('style');
   style.textContent = `
     #ca-panel {
       position: fixed;
       right: 16px;
-      bottom: 16px;
+      bottom: 34px;
       z-index: 999999;
       width: 256px;
       padding: 10px 12px;
@@ -67,6 +67,30 @@
       font-size: 13px;
       user-select: none;
       box-sizing: border-box;
+    }
+    #ca-panel.is-hidden {
+      display: none;
+    }
+    #ca-dot {
+      position: fixed;
+      right: 10px;
+      bottom: 10px;
+      z-index: 1000000;
+      width: 14px;
+      height: 14px;
+      padding: 0;
+      border-radius: 50%;
+      background: rgba(34, 197, 94, 0.35);
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      cursor: pointer;
+      transition: opacity 0.15s, transform 0.15s, background 0.15s;
+    }
+    #ca-dot:hover {
+      background: rgba(34, 197, 94, 0.85);
+      transform: scale(1.2);
+    }
+    #ca-dot.is-panel-hidden {
+      background: rgba(161, 161, 170, 0.3);
     }
     #ca-header {
       display: flex;
@@ -222,6 +246,13 @@
   `;
   document.body.appendChild(panel);
 
+  // --- Кнопка-точка скрытия панели ---
+  const dotBtn = document.createElement('button');
+  dotBtn.id = 'ca-dot';
+  dotBtn.type = 'button';
+  dotBtn.title = 'Скрыть / показать панель';
+  document.body.appendChild(dotBtn);
+
   const elBadge = panel.querySelector('#ca-badge');
   const elMove = panel.querySelector('#ca-move');
   const elEval = panel.querySelector('#ca-eval');
@@ -231,6 +262,16 @@
   const btnArrow = panel.querySelector('#ca-arrow');
   const chkMyTurn = panel.querySelector('#ca-myturn');
   const selSpeed = panel.querySelector('#ca-speed');
+
+  dotBtn.addEventListener('click', () => {
+    const hidden = panel.classList.toggle('is-hidden');
+    dotBtn.classList.toggle('is-panel-hidden', hidden);
+    if (hidden) {
+      clearArrow();
+    } else if (state.lastMove && state.lastBoardInfo) {
+      drawArrow(state.lastMove, state.lastBoardInfo.boardEl, state.lastBoardInfo.isFlipped);
+    }
+  });
 
   // Перетаскивание панели
   (() => {
@@ -267,7 +308,7 @@
 
   function drawArrow(uciMove, boardEl, isFlipped) {
     clearArrow();
-    if (!state.showArrow || !state.enabled || !uciMove || !boardEl) return;
+    if (!state.showArrow || !state.enabled || panel.classList.contains('is-hidden') || !uciMove || !boardEl) return;
 
     const rect = boardEl.getBoundingClientRect();
     if (rect.width < 50) return;
@@ -444,20 +485,28 @@
         for (const cls of h.classList) {
           const sm = cls.match(/^square-(\d)(\d)$/);
           if (sm) {
-            const ch = grid[8 - parseInt(sm[2], 10)][parseInt(sm[1], 10) - 1];
-            if (ch) turn = ch === ch.toUpperCase() ? 'b' : 'w';
+            const f = parseInt(sm[1], 10);
+            const r = parseInt(sm[2], 10);
+            const piece = grid[8 - r]?.[f - 1];
+            if (piece) {
+              turn = piece === piece.toUpperCase() ? 'b' : 'w';
+              break;
+            }
           }
         }
+        if (turn) break;
       }
     }
+
     if (!turn) turn = 'w';
 
+    const myColor = isFlipped ? 'b' : 'w';
     return {
       boardEl: board,
       grid,
-      isFlipped,
-      myColor: isFlipped ? 'b' : 'w',
       turn,
+      isFlipped,
+      isMyTurn: turn === myColor,
       fen: buildFen(grid, turn),
     };
   }
@@ -466,7 +515,6 @@
   function readLichess() {
     const board = document.querySelector('cg-board');
     if (!board) return null;
-    if (board.querySelector('piece.dragging')) return null;
 
     const wrap = board.closest('.cg-wrap');
     const isFlipped = wrap ? wrap.classList.contains('orientation-black') : false;
@@ -474,425 +522,258 @@
     if (rect.width < 50) return null;
 
     const sqSize = rect.width / 8;
-    const grid = Array.from({ length: 8 }, () => Array(8).fill(null));
-    const typeMap = { pawn: 'p', knight: 'n', bishop: 'b', rook: 'r', queen: 'q', king: 'k' };
-
-    const pieces = board.querySelectorAll('piece:not(.ghost)');
+    const pieces = board.querySelectorAll('piece');
     if (!pieces.length) return null;
 
-    for (const p of pieces) {
-      const isWhite = p.classList.contains('white');
-      const isBlack = p.classList.contains('black');
+    const grid = Array.from({ length: 8 }, () => Array(8).fill(null));
+    const roleMap = { pawn: 'p', knight: 'n', bishop: 'b', rook: 'r', queen: 'q', king: 'k' };
+
+    for (const el of pieces) {
+      if (el.classList.contains('dragging') || el.classList.contains('ghost')) continue;
+      const isWhite = el.classList.contains('white');
+      const isBlack = el.classList.contains('black');
       if (!isWhite && !isBlack) continue;
 
       let type = null;
-      for (const [cls, ch] of Object.entries(typeMap)) {
-        if (p.classList.contains(cls)) { type = ch; break; }
+      for (const [role, ch] of Object.entries(roleMap)) {
+        if (el.classList.contains(role)) { type = ch; break; }
       }
       if (!type) continue;
 
-      const pr = p.getBoundingClientRect();
-      const col = Math.round((pr.left - rect.left) / sqSize);
-      const row = Math.round((pr.top - rect.top) / sqSize);
+      const m = (el.style.transform || '').match(/translate\(\s*([\d.-]+)px,\s*([\d.-]+)px\s*\)/);
+      if (!m) continue;
+
+      const col = Math.round(parseFloat(m[1]) / sqSize);
+      const row = Math.round(parseFloat(m[2]) / sqSize);
       if (col < 0 || col > 7 || row < 0 || row > 7) continue;
 
-      const r = isFlipped ? 7 - row : row;
-      const c = isFlipped ? 7 - col : col;
-      grid[r][c] = isWhite ? type.toUpperCase() : type;
+      const file = isFlipped ? 7 - col : col;
+      const rank = isFlipped ? row : 7 - row;
+      grid[7 - rank][file] = isWhite ? type.toUpperCase() : type;
     }
 
     if (!isValidGrid(grid)) return null;
 
     let turn = null;
-    const lastMoves = board.querySelectorAll('square.last-move');
-    for (const sq of lastMoves) {
-      const sr = sq.getBoundingClientRect();
-      const col = Math.round((sr.left - rect.left) / sqSize);
-      const row = Math.round((sr.top - rect.top) / sqSize);
-      if (col >= 0 && col <= 7 && row >= 0 && row <= 7) {
-        const ch = grid[isFlipped ? 7 - row : row][isFlipped ? 7 - col : col];
-        if (ch) turn = ch === ch.toUpperCase() ? 'b' : 'w';
-      }
-    }
-    if (!turn) {
-      if (document.querySelector('.rclock-white.rclock-turn')) turn = 'w';
-      else if (document.querySelector('.rclock-black.rclock-turn')) turn = 'b';
-    }
-    if (!turn) {
-      const kwdbCount = document.querySelectorAll('l4x kwdb').length;
-      turn = kwdbCount % 2 === 1 ? 'b' : 'w';
+    const moveNodes = document.querySelectorAll('l4x kwdb, rm6 kwdb');
+    if (moveNodes.length > 0) {
+      turn = moveNodes.length % 2 === 1 ? 'b' : 'w';
+    } else {
+      turn = 'w';
     }
 
+    const myColor = isFlipped ? 'b' : 'w';
     return {
       boardEl: board,
       grid,
-      isFlipped,
-      myColor: isFlipped ? 'b' : 'w',
       turn,
+      isFlipped,
+      isMyTurn: turn === myColor,
       fen: buildFen(grid, turn),
     };
   }
 
-  // --- Локальный Stockfish Web Worker ---
-  const engine = {
-    mode: 'loading', // 'loading' | 'local' | 'cloud'
-    worker: null,
-    ready: false,
-    activeJob: null,
-    queuedJob: null,
-    watchdog: null,
-  };
-
-  function setCloudMode() {
-    if (engine.mode === 'cloud') return;
-    engine.mode = 'cloud';
-    engine.ready = true;
-    elBadge.textContent = '☁ Облако';
-    elBadge.className = 'is-cloud';
-    elEval.textContent = 'Готов (облачный SF)';
-    state.lastFen = '';
-    tick();
+  function readBoard() {
+    if (IS_CHESS_COM) return readChessCom();
+    if (IS_LICHESS) return readLichess();
+    return null;
   }
 
-  function startLocalJob(job) {
-    engine.activeJob = job;
-    clearTimeout(engine.watchdog);
-    engine.watchdog = setTimeout(() => {
-      if (engine.activeJob === job && engine.worker) {
-        engine.worker.postMessage('stop');
-      }
-    }, job.movetime + 2000);
+  // --- Локальный Stockfish (Web Worker) + облачный резерв ---
+  let sfWorker = null;
+  let sfReady = false;
+  let pendingResolve = null;
+  let lastScoreLabel = '';
 
-    engine.worker.postMessage(`position fen ${job.fen}`);
-    engine.worker.postMessage(`go movetime ${job.movetime}`);
+  function setBadge(text, cls) {
+    elBadge.textContent = text;
+    elBadge.className = cls || '';
   }
 
-  function initLocalStockfish() {
-    const bootTimer = setTimeout(() => {
-      if (engine.mode === 'loading') setCloudMode();
-    }, 6000);
-
+  function initStockfish() {
     GM_xmlhttpRequest({
       method: 'GET',
       url: STOCKFISH_URL,
-      timeout: 5500,
       onload: (res) => {
-        if (res.status < 200 || res.status >= 300 || !res.responseText) {
-          clearTimeout(bootTimer);
-          setCloudMode();
-          return;
-        }
         try {
           const blob = new Blob([res.responseText], { type: 'application/javascript' });
-          const blobUrl = URL.createObjectURL(blob);
-          const worker = new Worker(blobUrl);
-          engine.worker = worker;
+          const workerUrl = URL.createObjectURL(blob);
+          sfWorker = new Worker(workerUrl);
 
-          worker.onerror = () => {
-            clearTimeout(bootTimer);
-            setCloudMode();
-          };
-
-          worker.onmessage = (e) => {
-            const line = typeof e.data === 'string' ? e.data : '';
-            if (!line) return;
-
+          sfWorker.onmessage = (e) => {
+            const line = String(e.data || '');
             if (line === 'uciok') {
-              worker.postMessage('setoption name Hash value 32');
-              worker.postMessage('isready');
-              return;
-            }
-
-            if (line === 'readyok') {
-              if (engine.mode !== 'local') {
-                clearTimeout(bootTimer);
-                engine.mode = 'local';
-                engine.ready = true;
-                elBadge.textContent = '⚡ Локально';
-                elBadge.className = 'is-local';
-                elEval.textContent = 'Движок готов';
-                state.lastFen = '';
-                tick();
+              sfReady = true;
+              setBadge('Local', 'is-local');
+              elEval.textContent = 'Движок готов';
+              scheduleCheck(true);
+            } else if (line.startsWith('info ') && line.includes(' score ')) {
+              const mateM = line.match(/score mate (-?\d+)/);
+              const cpM = line.match(/score cp (-?\d+)/);
+              if (mateM) {
+                lastScoreLabel = `Мат в ${Math.abs(parseInt(mateM[1], 10))}`;
+              } else if (cpM) {
+                const val = (parseInt(cpM[1], 10) / 100).toFixed(2);
+                lastScoreLabel = `Оценка: ${val > 0 ? '+' : ''}${val}`;
               }
-              return;
-            }
-
-            const job = engine.activeJob;
-            if (!job) return;
-
-            // Промежуточный вывод (мгновенная стрелка ещё до завершения расчёта)
-            if (line.startsWith('info ') && line.includes(' pv ') && !job.aborted) {
-              const dMatch = line.match(/\bdepth (\d+)/);
-              const pvMatch = line.match(/\bpv ([a-h][1-8][a-h][1-8][qrbn]?)/);
-              const cpMatch = line.match(/\bscore cp (-?\d+)/);
-              const mateMatch = line.match(/\bscore mate (-?\d+)/);
-
-              if (dMatch) job.depth = parseInt(dMatch[1], 10);
-              if (mateMatch) {
-                const m = parseInt(mateMatch[1], 10);
-                job.scoreText = m > 0 ? `Мат в ${m}` : `Мат нам в ${Math.abs(m)}`;
-              } else if (cpMatch) {
-                const cp = parseInt(cpMatch[1], 10);
-                const sign = job.info.turn === 'w' ? 1 : -1;
-                const val = (cp * sign) / 100;
-                job.scoreText = `${val > 0 ? '+' : ''}${val.toFixed(2)}`;
-              }
-
-              if (pvMatch) {
-                const pvMove = pvMatch[1];
-                if (job.depth >= 4 && pvMove !== job.lastPreviewMove) {
-                  job.lastPreviewMove = pvMove;
-                  const ms = Math.round(performance.now() - job.startTime);
-                  const lbl = `${job.scoreText || '…'} · d${job.depth} · ${ms} мс`;
-                  renderMove(pvMove, job.info, lbl, false);
-                }
-              }
-              return;
-            }
-
-            // Финальный лучший ход
-            if (line.startsWith('bestmove ')) {
-              clearTimeout(engine.watchdog);
-              const finished = engine.activeJob;
-              engine.activeJob = null;
-
-              if (!finished.aborted && finished.fen === state.lastFen) {
-                const uci = line.split(' ')[1];
-                const ms = Math.round(performance.now() - finished.startTime);
-                const lbl = `${finished.scoreText || 'Готово'} · d${finished.depth || '?'} · ${ms} мс`;
-
-                if (uci && uci !== '(none)') {
-                  fenCache.set(`${finished.fen}|${finished.movetime}`, { uci, lbl });
-                  if (fenCache.size > 300) fenCache.clear();
-                  renderMove(uci, finished.info, lbl, true);
-                } else {
-                  elMove.textContent = 'Нет ходов';
-                  clearArrow();
-                }
-              }
-
-              if (engine.queuedJob) {
-                const next = engine.queuedJob;
-                engine.queuedJob = null;
-                startLocalJob(next);
+            } else if (line.startsWith('bestmove ')) {
+              const best = line.split(' ')[1];
+              if (pendingResolve) {
+                const fn = pendingResolve;
+                pendingResolve = null;
+                fn({ move: best, evalLabel: lastScoreLabel || 'Local Stockfish' });
               }
             }
           };
 
-          worker.postMessage('uci');
-        } catch {
-          clearTimeout(bootTimer);
-          setCloudMode();
+          sfWorker.postMessage('uci');
+        } catch (err) {
+          setBadge('Cloud', 'is-cloud');
+          elEval.textContent = 'Облачный режим';
         }
       },
       onerror: () => {
-        clearTimeout(bootTimer);
-        setCloudMode();
-      },
-      ontimeout: () => {
-        clearTimeout(bootTimer);
-        setCloudMode();
+        setBadge('Cloud', 'is-cloud');
+        elEval.textContent = 'Облачный режим';
       },
     });
   }
 
-  // --- Облачный резерв (гонка двух API наперегонки) ---
-  function queryChessApi(fen, depth) {
+  function solveLocal(fen, movetime) {
+    return new Promise((resolve, reject) => {
+      if (!sfWorker || !sfReady) return reject(new Error('No local worker'));
+      lastScoreLabel = '';
+      pendingResolve = resolve;
+      sfWorker.postMessage('stop');
+      sfWorker.postMessage(`position fen ${fen}`);
+      sfWorker.postMessage(`go movetime ${movetime}`);
+    });
+  }
+
+  function solveCloud(fen) {
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
         method: 'POST',
         url: 'https://chess-api.com/v1',
         headers: { 'Content-Type': 'application/json' },
-        data: JSON.stringify({ fen, depth }),
-        timeout: 4500,
+        data: JSON.stringify({ fen, depth: 12 }),
         onload: (res) => {
           try {
-            const d = JSON.parse(res.responseText);
-            if (d?.move) {
-              const score = d.mate != null
-                ? `Мат в ${Math.abs(d.mate)}`
-                : (d.eval != null ? `${Number(d.eval) > 0 ? '+' : ''}${Number(d.eval).toFixed(2)}` : '');
-              resolve({ uci: d.move, score });
-            } else reject(new Error('no move'));
-          } catch (e) { reject(e); }
+            const data = JSON.parse(res.responseText);
+            if (data && data.move) {
+              const evalStr = data.mate
+                ? `Мат в ${Math.abs(data.mate)}`
+                : (typeof data.eval === 'number' ? `Оценка: ${data.eval > 0 ? '+' : ''}${data.eval.toFixed(2)}` : 'Cloud API');
+              resolve({ move: data.move, evalLabel: evalStr });
+              return;
+            }
+          } catch (_) {}
+          reject(new Error('Cloud API failed'));
         },
-        onerror: reject,
-        ontimeout: reject,
+        onerror: () => reject(new Error('Network error')),
       });
     });
   }
 
-  function queryStockfishOnline(fen, depth) {
-    return new Promise((resolve, reject) => {
-      GM_xmlhttpRequest({
-        method: 'GET',
-        url: `https://stockfish.online/api/s/v2.php?fen=${encodeURIComponent(fen)}&depth=${depth}`,
-        timeout: 4500,
-        onload: (res) => {
-          try {
-            const d = JSON.parse(res.responseText);
-            if (d?.success && d.bestmove) {
-              const parts = d.bestmove.split(' ');
-              const uci = parts[1] || parts[0];
-              const score = d.mate != null
-                ? `Мат в ${Math.abs(d.mate)}`
-                : (d.evaluation != null ? `${Number(d.evaluation) > 0 ? '+' : ''}${Number(d.evaluation).toFixed(2)}` : '');
-              resolve({ uci, score });
-            } else reject(new Error('no move'));
-          } catch (e) { reject(e); }
-        },
-        onerror: reject,
-        ontimeout: reject,
-      });
-    });
-  }
-
-  async function analyzeCloud(info) {
-    const start = performance.now();
-    const depth = state.movetime <= 120 ? 9 : (state.movetime <= 300 ? 11 : 13);
-    elEval.textContent = 'Запрос в облако...';
-    try {
-      const res = await Promise.any([
-        queryChessApi(info.fen, depth),
-        queryStockfishOnline(info.fen, depth),
-      ]);
-      if (info.fen !== state.lastFen) return;
-      const ms = Math.round(performance.now() - start);
-      const lbl = `${res.score || 'Готово'} · ☁ ${ms} мс`;
-      fenCache.set(`${info.fen}|${state.movetime}`, { uci: res.uci, lbl });
-      renderMove(res.uci, info, lbl, true);
-    } catch {
-      if (info.fen === state.lastFen) {
-        elEval.textContent = 'Ошибка сети (нажмите ↻)';
-        state.lastFen = '';
-      }
-    }
-  }
-
-  // --- Запуск анализа ---
-  function analyzePosition(info) {
-    const cacheKey = `${info.fen}|${state.movetime}`;
-    const cached = fenCache.get(cacheKey);
-    if (cached) {
-      renderMove(cached.uci, info, `${cached.lbl} (кэш)`, true);
+  async function analyzePosition(info, force) {
+    if (!state.enabled) return;
+    if (state.onlyMyTurn && !info.isMyTurn) {
+      elMove.textContent = 'Ход соперника...';
+      clearArrow();
       return;
     }
 
-    if (engine.mode === 'local' && engine.ready) {
-      const job = {
-        fen: info.fen,
-        info,
-        movetime: state.movetime,
-        startTime: performance.now(),
-        depth: 0,
-        scoreText: '',
-        lastPreviewMove: null,
-        aborted: false,
-      };
-      if (engine.activeJob) {
-        engine.activeJob.aborted = true;
-        engine.queuedJob = job;
-        engine.worker.postMessage('stop');
-      } else {
-        startLocalJob(job);
+    if (!force && fenCache.has(info.fen)) {
+      const cached = fenCache.get(info.fen);
+      renderMove(cached.move, info, cached.evalLabel, true);
+      return;
+    }
+
+    elEval.textContent = 'Считаю...';
+    try {
+      const result = sfReady
+        ? await solveLocal(info.fen, state.movetime)
+        : await solveCloud(info.fen);
+
+      if (result && result.move && result.move !== '(none)') {
+        fenCache.set(info.fen, result);
+        renderMove(result.move, info, result.evalLabel, true);
       }
-    } else if (engine.mode === 'cloud') {
-      analyzeCloud(info);
+    } catch (_) {
+      elEval.textContent = 'Ошибка расчёта';
     }
   }
 
-  function tick() {
-    if (!state.enabled || engine.mode === 'loading') return;
-
-    const info = IS_CHESS_COM ? readChessCom() : (IS_LICHESS ? readLichess() : null);
+  function checkBoard(force = false) {
+    if (!state.enabled) return;
+    const info = readBoard();
     if (!info) return;
 
-    if (state.onlyMyTurn && info.turn !== info.myColor) {
-      if (state.lastFen !== info.fen) {
-        state.lastFen = info.fen;
-        state.lastMove = null;
-        if (engine.activeJob && engine.worker) {
-          engine.activeJob.aborted = true;
-          engine.queuedJob = null;
-          engine.worker.postMessage('stop');
-        }
-        clearArrow();
-        elMove.textContent = 'Ход соперника';
-        elEval.textContent = 'Ожидание...';
-      }
-      return;
-    }
-
-    if (info.fen !== state.lastFen) {
-      state.lastFen = info.fen;
-      analyzePosition(info);
-    }
+    if (!force && info.fen === state.lastFen) return;
+    state.lastFen = info.fen;
+    analyzePosition(info, force);
   }
 
-  function scheduleTick() {
+  function scheduleCheck(force = false) {
     clearTimeout(state.debounceTimer);
-    state.debounceTimer = setTimeout(tick, 25);
+    state.debounceTimer = setTimeout(() => checkBoard(force), 80);
   }
 
-  // --- Обработчики кнопок ---
+  // --- Кнопки управления ---
   btnToggle.addEventListener('click', () => {
     state.enabled = !state.enabled;
     btnToggle.textContent = state.enabled ? 'ВКЛ' : 'ВЫКЛ';
     btnToggle.classList.toggle('is-off', !state.enabled);
     if (!state.enabled) {
       clearArrow();
-      window.speechSynthesis?.cancel();
+      elMove.textContent = 'Пауза';
     } else {
-      state.lastFen = '';
-      tick();
+      scheduleCheck(true);
     }
   });
 
   btnRetry.addEventListener('click', () => {
-    fenCache.delete(`${state.lastFen}|${state.movetime}`);
     state.lastFen = '';
-    tick();
+    scheduleCheck(true);
   });
 
   btnVoice.addEventListener('click', () => {
     state.voice = !state.voice;
     btnVoice.textContent = state.voice ? '🔊 Голос' : '🔇 Без звука';
-    if (!state.voice) window.speechSynthesis?.cancel();
   });
 
   btnArrow.addEventListener('click', () => {
     state.showArrow = !state.showArrow;
-    btnArrow.textContent = state.showArrow ? '↗ Стрелка' : '✕ Без стрелки';
-    if (!state.showArrow) clearArrow();
-    else if (state.lastMove && state.lastBoardInfo) {
+    btnArrow.textContent = state.showArrow ? '↗ Стрелка' : '✕ Скрыта';
+    if (!state.showArrow) {
+      clearArrow();
+    } else if (state.lastMove && state.lastBoardInfo) {
       drawArrow(state.lastMove, state.lastBoardInfo.boardEl, state.lastBoardInfo.isFlipped);
     }
   });
 
   chkMyTurn.addEventListener('change', () => {
     state.onlyMyTurn = chkMyTurn.checked;
-    state.lastFen = '';
-    tick();
+    scheduleCheck(true);
   });
 
   selSpeed.addEventListener('change', () => {
-    state.movetime = parseInt(selSpeed.value, 10);
-    state.lastFen = '';
-    tick();
+    state.movetime = parseInt(selSpeed.value, 10) || 120;
   });
 
-  const syncArrow = () => {
-    if (state.showArrow && state.lastMove && state.lastBoardInfo) {
+  // Перерисовка стрелки при скролле и ресайзе
+  const repositionArrow = () => {
+    if (state.lastMove && state.lastBoardInfo) {
       drawArrow(state.lastMove, state.lastBoardInfo.boardEl, state.lastBoardInfo.isFlipped);
     }
   };
-  window.addEventListener('resize', syncArrow);
-  window.addEventListener('scroll', syncArrow, true);
+  window.addEventListener('resize', repositionArrow);
+  window.addEventListener('scroll', repositionArrow, true);
 
-  const observer = new MutationObserver(scheduleTick);
+  // Отслеживание изменений на доске
+  const observer = new MutationObserver(() => scheduleCheck(false));
   observer.observe(document.body, { childList: true, subtree: true, attributes: true });
-  setInterval(tick, 150);
+  setInterval(() => checkBoard(false), 1200);
 
-  // Старт локального Stockfish
-  initLocalStockfish();
+  initStockfish();
 })();
